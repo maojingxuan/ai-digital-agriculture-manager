@@ -439,7 +439,7 @@ apps/api/models/tts-zh-ll/sherpa-onnx-vits-zh-ll/
 
 #### 图片方式
 
-1. 进入“AI 农业问诊”，作物类型建议选择“玉米”。
+1. 进入“AI 农业问诊”，作物类型固定为“玉米”。
 2. 上传 JPG/JPEG/PNG/WEBP/GIF/BMP，或授权摄像头后拍照。
 3. 可填写症状描述，帮助知识检索和 LLM 综合分析。
 4. 点击“启动 YOLO 智能诊断”。
@@ -683,6 +683,8 @@ npm run start -w apps/api
 
 推荐用 Nginx/Caddy 终止 TLS，将 `/api` 和 `/uploads` 反向代理到 `127.0.0.1:3001`，静态托管 `apps/web/dist`。
 
+Vite 与 API 默认绑定 `127.0.0.1`。本机开发请打开 `http://127.0.0.1:5173`，前端默认通过同源 `/api` 访问后端。使用单层 Nginx 反向代理时，将 `API_TRUSTED_PROXIES` 配置为代理实际使用的地址（同机 IPv4 为 `127.0.0.1`），并在代理位置配置 `proxy_set_header X-Forwarded-For $remote_addr;`，覆盖客户端传入的同名头。代理应作为外部客户端的唯一入口。直连 API 时留空，API 使用连接来源地址。限流和失败锁定按客户端地址归属。
+
 也可启用 API 内置 HTTPS：
 
 ```dotenv
@@ -692,6 +694,7 @@ TLS_KEY_PATH=/absolute/path/private.key
 ```
 
 证书或私钥缺失时服务会拒绝启动，不会静默退回 HTTP。
+设置 `API_BIND_HOST` 为非回环地址时，必须启用 API 内置 HTTPS。通过反向代理终止 TLS 时，保持 API 的默认本机绑定。
 
 ### 14.3 当前安全实现
 
@@ -705,7 +708,17 @@ TLS_KEY_PATH=/absolute/path/private.key
 - 登录、注册、改密事件落库，查询时清理 90 天前记录；
 - 设备命令类型校验与操作日志。
 
+YOLO 默认校验内置权重、图像脚本和视频脚本的 SHA-256，校验后从同一临时副本加载。使用自定义资产时，通过部署环境变量 `YOLO_MODEL_SHA256`、`YOLO_SCRIPT_SHA256` 或 `YOLO_VIDEO_SCRIPT_SHA256` 固定可信摘要。已知可信的发布摘要应单独保管。Python 子进程仅接收运行所需的环境变量。RAG 的引用必须对应实际检索片段，模型只选择证据，最终显示由服务端预设的观察建议。
+
+LLM、YOLO、TTS 和 ASR 分别通过 `MODEL_<服务>_CONCURRENCY`、`MODEL_<服务>_USER_DAILY` 和 `MODEL_<服务>_GLOBAL_DAILY` 配置并发、个人及全局额度。默认值依次为 LLM 3/120/1200、YOLO 1/50/300、TTS 2/200/2000、ASR 2/300/3000。每日额度以 UTC 日为周期，计数在进程重启时重置。LLM 每次向供应商请求都占用一次调用额度，包括重试。该额度以请求次数计量。
+
+上传默认预留每人 512 MiB、全局 4096 MiB，并保留 256 MiB 磁盘余量，可通过 `UPLOAD_USER_MIB`、`UPLOAD_TOTAL_MIB`、`UPLOAD_DISK_FREE_MIB` 调整。每次上传的预留包含输入和派生媒体。个人可在历史记录页删除自己的问诊及巡田记录，管理员可管理所有记录；管理员也可通过 `DELETE /api/knowledge/retrieval-logs/:id` 删除单条检索日志。新增检索日志只保留状态和引用标识等元数据。
+
+开启 `DATA_RETENTION_ENABLED=true` 后，服务启动时及随后每小时检查过期数据，默认保留问诊和巡田记录 90 天、检索日志 30 天，可分别用 `FIELD_RECORD_RETENTION_DAYS` 和 `RETRIEVAL_LOG_RETENTION_DAYS` 调整。启用前应备份，因为该策略适用于既有记录。无引用的上传媒体和中断的临时上传由定期任务回收。
+
 SQLite、进程内登录限流和本地文件上传适合单机 MVP。多实例生产部署应迁移到 PostgreSQL/MySQL、Redis 限流/会话状态和对象存储。
+
+新数据库由 `npm run db:migrate` 添加设备运行状态和视频诊断列。若旧环境已通过 `db push` 添加这些列，先备份并核对全部列与 [迁移 SQL](apps/api/prisma/migrations/20261130090000_add_runtime_storage_columns/migration.sql) 一致，再用 `npm exec -w apps/api -- prisma migrate resolve --applied 20261130090000_add_runtime_storage_columns` 登记该迁移。
 
 ### 14.4 源码安全审查（2026-11-12）
 
@@ -719,7 +732,7 @@ SQLite、进程内登录限流和本地文件上传适合单机 MVP。多实例�
 | 中 | 视频诊断可能保留过多解码帧 | 限制帧数、时长和进程内存，仅保留候选帧 |
 | 中 | 上传文件缺少累计配额和完整清理流程 | 设置用户及全局配额，清理失败和过期文件 |
 
-以上问题尚未由代码修复。对外部署前应完成修复与回归验证；现有单文件大小和请求频率限制不能替代累计资源上限。
+该表记录审查时的版本状态。后续加入的调用额度、上传配额和清理机制见上文。
 
 ---
 

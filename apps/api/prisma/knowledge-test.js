@@ -19,7 +19,7 @@ async function main() {
 
   const latestLog = await prisma.knowledgeRetrievalLog.findFirstOrThrow({
     where: {
-      query: question
+      query: ""
     },
     orderBy: {
       createdAt: "desc"
@@ -27,6 +27,7 @@ async function main() {
   });
 
   assert.equal(latestLog.status, "success");
+  assert.equal(latestLog.answer, null, "Full answers should not be persisted");
   assert.ok(Array.isArray(latestLog.results));
   assert.ok(latestLog.results.length > 0);
 

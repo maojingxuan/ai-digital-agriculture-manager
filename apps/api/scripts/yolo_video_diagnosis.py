@@ -64,6 +64,8 @@ def extract_key_frames(video_path, max_frames):
             ok, frame = cap.read()
             if not ok:
                 break
+            if index >= 7200 or frame.shape[0] * frame.shape[1] > 8_300_000:
+                raise ValueError("视频帧数或分辨率超过限制")
             if index % scan_step == 0:
                 small = cv2.resize(frame, (128, 128))
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
@@ -157,7 +159,12 @@ def main():
             # 原帧落盘（标注图由 infer_image 绘制）
             cv2_ok = None
             import cv2
-            cv2_ok = cv2.imwrite(frame_path, kf["frame"])
+            frame = kf["frame"]
+            height, width = frame.shape[:2]
+            scale = min(1, 1280 / max(height, width))
+            if scale < 1:
+                frame = cv2.resize(frame, (int(width * scale), int(height * scale)), interpolation=cv2.INTER_AREA)
+            cv2_ok = cv2.imwrite(frame_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if not cv2_ok:
                 raise RuntimeError(f"关键帧保存失败: {frame_path}")
 

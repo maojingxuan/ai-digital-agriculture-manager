@@ -304,6 +304,9 @@ def infer_image(model, image_path, output_path, conf=0.10):
 
     # Open with PIL Image to support extensionless uploads from multer
     pil_img = Image.open(image_path)
+    if pil_img.width * pil_img.height > 24_000_000:
+        raise ValueError("图像像素数超过限制")
+    pil_img.thumbnail((1920, 1920))
     if pil_img.mode != 'RGB':
         pil_img = pil_img.convert('RGB')
 
@@ -343,8 +346,7 @@ def infer_image(model, image_path, output_path, conf=0.10):
 
         annotated_frame = results[0].plot()
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        cv2.imwrite(output_path, annotated_frame)
-        annotated_saved = True
+        annotated_saved = cv2.imwrite(output_path, annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
 
     if detections:
         top_detection = detections[0]

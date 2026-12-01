@@ -2,6 +2,9 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { pythonEnvironment } from "../config/pythonEnvironment.js";
+import { ModelBudgetError, runModel } from "./modelBudget.js";
+import { withYoloAssets } from "./yoloAssets.js";
 import type {
   DiagnosisRecord,
   VideoDiagnosisRecord,
@@ -170,6 +173,7 @@ export class YoloDiagnosisService {
           {
             timeout: 5000,
             windowsHide: true,
+            env: pythonEnvironment(candidate.executable),
           },
         );
         return candidate;
@@ -187,25 +191,22 @@ export class YoloDiagnosisService {
     imagePath: string,
     outputAnnotatedPath: string,
   ): Promise<YoloRawOutput> {
-    if (!fs.existsSync(this.modelPath)) {
-      throw new Error(`未找到 YOLO 农业模型权重: ${this.modelPath}`);
-    }
+    return runModel("yolo", () => withYoloAssets(this.modelPath, this.scriptPath, undefined,
+      (assets) => this.inferImage(path.resolve(imagePath), path.resolve(outputAnnotatedPath), assets)));
+  }
 
-    if (!fs.existsSync(this.scriptPath)) {
-      throw new Error(`未找到 YOLO 推理脚本: ${this.scriptPath}`);
-    }
-
+  private async inferImage(imagePath: string, outputAnnotatedPath: string, assets: { script: string; model: string; cwd: string }): Promise<YoloRawOutput> {
     fs.mkdirSync(this.configDir, { recursive: true });
 
-    this.pythonCommand ??= this.findPython();
+    this.pythonCommand ??= this.findPython().catch((error) => { this.pythonCommand = undefined; throw error; });
     const python = await this.pythonCommand;
 
     const args = [
-      this.scriptPath,
+      "-E", "-s", "-B", assets.script,
       "--image",
       imagePath,
       "--model",
-      this.modelPath,
+      assets.model,
       "--output",
       outputAnnotatedPath,
       "--conf",
@@ -217,11 +218,8 @@ export class YoloDiagnosisService {
         python.executable,
         [...python.prefixArgs, ...args],
         {
-          env: {
-            ...process.env,
-            PYTHONIOENCODING: "utf-8",
-            YOLO_CONFIG_DIR: this.configDir,
-          },
+          cwd: assets.cwd,
+          env: { ...pythonEnvironment(python.executable), YOLO_CONFIG_DIR: this.configDir, YOLO_OFFLINE: "true", YOLO_AUTOINSTALL: "false" },
           timeout: 180000,
           windowsHide: true,
         },
@@ -239,7 +237,7 @@ export class YoloDiagnosisService {
         throw new Error(parsed.error || "YOLO 推理执行失败");
       }
 
-      return parsed;
+      return { ...parsed, modelName: path.basename(this.modelPath) };
     } catch (error) {
       const stdout =
         typeof error === "object" && error !== null && "stdout" in error
@@ -275,25 +273,22 @@ export class YoloDiagnosisService {
     outputDir: string,
     maxFrames = 12,
   ): Promise<VideoRawOutput> {
-    if (!fs.existsSync(this.modelPath)) {
-      throw new Error(`未找到 YOLO 农业模型权重: ${this.modelPath}`);
-    }
+    return runModel("yolo", () => withYoloAssets(this.modelPath, this.scriptPath, this.videoScriptPath,
+      (assets) => this.inferVideo(path.resolve(videoPath), path.resolve(outputDir), maxFrames, assets)));
+  }
 
-    if (!fs.existsSync(this.videoScriptPath)) {
-      throw new Error(`未找到 YOLO 视频推理脚本: ${this.videoScriptPath}`);
-    }
-
+  private async inferVideo(videoPath: string, outputDir: string, maxFrames: number, assets: { script: string; model: string; cwd: string }): Promise<VideoRawOutput> {
     fs.mkdirSync(this.configDir, { recursive: true });
 
-    this.pythonCommand ??= this.findPython();
+    this.pythonCommand ??= this.findPython().catch((error) => { this.pythonCommand = undefined; throw error; });
     const python = await this.pythonCommand;
 
     const args = [
-      this.videoScriptPath,
+      "-E", "-s", "-B", assets.script,
       "--video",
       videoPath,
       "--model",
-      this.modelPath,
+      assets.model,
       "--output-dir",
       outputDir,
       "--conf",
@@ -307,11 +302,8 @@ export class YoloDiagnosisService {
         python.executable,
         [...python.prefixArgs, ...args],
         {
-          env: {
-            ...process.env,
-            PYTHONIOENCODING: "utf-8",
-            YOLO_CONFIG_DIR: this.configDir,
-          },
+          cwd: assets.cwd,
+          env: { ...pythonEnvironment(python.executable), YOLO_CONFIG_DIR: this.configDir, YOLO_OFFLINE: "true", YOLO_AUTOINSTALL: "false" },
           timeout: 300000,
           windowsHide: true,
         },
@@ -329,7 +321,7 @@ export class YoloDiagnosisService {
         throw new Error(parsed.error || "YOLO 视频推理执行失败");
       }
 
-      return parsed;
+      return { ...parsed, modelName: path.basename(this.modelPath) };
     } catch (error) {
       const stdout =
         typeof error === "object" && error !== null && "stdout" in error
@@ -397,6 +389,7 @@ export class YoloDiagnosisService {
     try {
       yoloResult = await this.runInference(imageFile.path, annotatedFullPath);
     } catch (err) {
+      if (err instanceof ModelBudgetError) throw err;
       inferenceError = err instanceof Error ? err.message : String(err);
       console.warn(
         "[YoloDiagnosisService] Fallback to rule/text mode due to inference error:",
@@ -577,6 +570,7 @@ ${ragKnowledge ? `【农业知识库参考文献】：\n${ragKnowledge}` : ""}
     try {
       yoloResult = await this.runVideoInference(videoFile.path, framesDir);
     } catch (err) {
+      if (err instanceof ModelBudgetError) throw err;
       inferenceError = err instanceof Error ? err.message : String(err);
       console.warn(
         "[YoloDiagnosisService] Video fallback due to inference error:",

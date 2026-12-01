@@ -63,7 +63,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     throw new Error(body?.message ?? `请求失败：${response.status}`);
   }
 
-  return response.json() as Promise<T>;
+  return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }
 
 export const api = {
@@ -148,12 +148,14 @@ export const api = {
       body: formData,
     }),
   listDiagnosis: () => request<DiagnosisRecord[]>("/diagnosis"),
+  deleteDiagnosis: (id: string) => request<void>(`/diagnosis/${encodeURIComponent(id)}`, { method: "DELETE" }),
   createPatrol: (formData: FormData) =>
     request<PatrolReport>("/patrols", {
       method: "POST",
       body: formData,
     }),
   listPatrols: () => request<PatrolReport[]>("/patrols"),
+  deletePatrol: (id: string) => request<void>(`/patrols/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getDemoScenarios: (signal?: AbortSignal) =>
     request<DemoScenario[]>("/patrol-demo/scenarios", { signal }),
   getCurrentDemo: (signal?: AbortSignal) =>

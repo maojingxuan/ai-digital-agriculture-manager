@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { projectRootDir, voicePythonExecutable } from "../config/paths.js";
+import { pythonEnvironment } from "../config/pythonEnvironment.js";
+import { runModel } from "./modelBudget.js";
 
 interface QueueItem {
   wav: Buffer;
@@ -51,16 +53,19 @@ export class SherpaAsrService {
   }
 
   private spawnProcess(): Promise<void> {
-    if (this.proc && !this.proc.killed) return Promise.resolve();
     if (this.starting) return this.starting;
+    if (this.proc) {
+      return this.proc.killed ? Promise.reject(new Error("ASR 进程正在重启")) : Promise.resolve();
+    }
 
     console.log("[ASR] starting Python process...");
     this.starting = new Promise<void>((resolve, reject) => {
       const proc = spawn(this.pythonExec, [this.scriptPath], {
-        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
+        env: pythonEnvironment(this.pythonExec),
         windowsHide: true,
       });
       this.proc = proc;
+      proc.stdin.on("error", () => proc.kill());
       this.recvBuf = Buffer.alloc(0);
 
       let stderrBuf = "";
@@ -76,6 +81,7 @@ export class SherpaAsrService {
 
       let readySeen = false;
       const onStdout = (chunk: Buffer) => {
+        if (proc.killed) return;
         this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
         if (!readySeen) {
           const idx = this.recvBuf.indexOf("READY");
@@ -108,10 +114,14 @@ export class SherpaAsrService {
         reject(new Error(`ASR 进程启动失败: ${err.message}`));
       });
 
-      proc.on("exit", (code, signal) => {
+      proc.on("close", (code, signal) => {
+        if (this.proc !== proc) return;
+        clearTimeout(timer);
+        reject(new Error("ASR 进程启动时退出"));
         console.log(`[ASR] process exited code=${code} signal=${signal}`);
         this.starting = null;
         if (this.pending) {
+          clearTimeout(this.pending.timer);
           this.pending.reject(new Error(`ASR 进程退出 code=${code}`));
           this.pending = null;
         }
@@ -125,6 +135,7 @@ export class SherpaAsrService {
   }
 
   private onData(chunk: Buffer) {
+    if (!this.proc || this.proc.killed) return;
     this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
     this.tryParseResponse();
   }
@@ -146,7 +157,7 @@ export class SherpaAsrService {
   }
 
   private processQueue() {
-    if (this.pending || !this.proc || !this.proc.stdin) return;
+    if (this.pending || !this.proc || this.proc.killed || !this.proc.stdin) return;
     const item = this.queue.shift();
     if (!item) return;
 
@@ -155,7 +166,7 @@ export class SherpaAsrService {
 
     const timer = setTimeout(() => {
       if (this.pending) {
-        this.pending = null;
+        this.proc?.kill();
         item.reject(new Error("ASR 识别超时"));
       }
     }, 60000);
@@ -184,10 +195,12 @@ export class SherpaAsrService {
     if (!asrModelReady()) {
       throw new Error("ASR_MODEL_MISSING");
     }
-    await this.spawnProcess();
-    return new Promise<string>((resolve, reject) => {
-      this.queue.push({ wav, resolve, reject });
-      this.processQueue();
+    return runModel("asr", async () => {
+      await this.spawnProcess();
+      return new Promise<string>((resolve, reject) => {
+        this.queue.push({ wav, resolve, reject });
+        this.processQueue();
+      });
     });
   }
 }

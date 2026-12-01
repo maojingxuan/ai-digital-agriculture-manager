@@ -13,6 +13,7 @@ export function RecordsPage() {
   const [diagnosis, setDiagnosis] = useState<DiagnosisRecord[]>([]);
   const [patrols, setPatrols] = useState<PatrolReport[]>([]);
   const [error, setError] = useState("");
+  const [deleting, setDeleting] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<DiagnosisRecord | null>(
     null,
   );
@@ -41,6 +42,26 @@ export function RecordsPage() {
       );
   }, []);
 
+  async function removeRecord(kind: "diagnosis" | "patrol", id: string) {
+    if (!window.confirm("确认永久删除这条记录及其关联媒体？")) return;
+    setDeleting(true);
+    setError("");
+    try {
+      if (kind === "diagnosis") {
+        await api.deleteDiagnosis(id);
+        setDiagnosis((items) => items.filter((item) => item.id !== id));
+        setSelectedRecord((record) => record?.id === id ? null : record);
+      } else {
+        await api.deletePatrol(id);
+        setPatrols((items) => items.filter((item) => item.id !== id));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "记录删除失败");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <section className="page">
       <div className="page-header">
@@ -53,6 +74,7 @@ export function RecordsPage() {
         </div>
       </div>
 
+      {error && <p role="alert">{error}</p>}
       <div className="two-column">
         <section className="list-panel diag-panel">
           <h2>问诊记录</h2>
@@ -77,6 +99,9 @@ export function RecordsPage() {
                   >
                     详细记录
                   </button>
+                  <button type="button" className="text-button" disabled={deleting} onClick={() => void removeRecord("diagnosis", item.id)}>
+                    删除记录
+                  </button>
                 </article>
               ))}
             </div>
@@ -88,7 +113,6 @@ export function RecordsPage() {
           <button className="secondary-button" onClick={refreshPatrols}>
             刷新巡田报告
           </button>
-          {error && <p role="alert">{error}</p>}
           {patrols.length === 0 ? (
             <p className="muted">暂无巡田报告。</p>
           ) : (
@@ -109,6 +133,9 @@ export function RecordsPage() {
                       onUpdated={refreshPatrols}
                     />
                   </details>
+                  <button type="button" className="text-button" disabled={deleting} onClick={() => void removeRecord("patrol", item.id)}>
+                    删除报告
+                  </button>
                 </article>
               ))}
             </div>

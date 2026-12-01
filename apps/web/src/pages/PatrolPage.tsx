@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { PatrolReport } from "@agri/shared";
+import { useEffect, useState } from "react";
+import type { GreenhouseSummary, PatrolReport } from "@agri/shared";
 import { ClipboardCheck } from "lucide-react";
 import { api } from "../services/api";
 import { PatrolDemoPanel } from "../components/PatrolDemoPanel";
@@ -9,6 +9,15 @@ export function PatrolPage() {
   const [report, setReport] = useState<PatrolReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [greenhouses, setGreenhouses] = useState<GreenhouseSummary[]>([]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.listGreenhouses(controller.signal).then(setGreenhouses).catch((err) => {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "大棚列表加载失败");
+    });
+    return () => controller.abort();
+  }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -48,8 +57,11 @@ export function PatrolPage() {
         <div className="two-column">
           <form className="form-panel" onSubmit={handleSubmit}>
             <label>
-              地块名称
-              <input name="plotName" placeholder="例如：1号玉米大棚" />
+              巡田大棚
+              <select name="greenhouseId" defaultValue="" required>
+                <option value="" disabled>请选择大棚</option>
+                {greenhouses.map((greenhouse) => <option key={greenhouse.id} value={greenhouse.id}>{greenhouse.name}</option>)}
+              </select>
             </label>
             <label>
               作物名称
@@ -59,7 +71,7 @@ export function PatrolPage() {
               上传巡田图片
               <input name="image" type="file" accept="image/*" />
             </label>
-            <button className="primary-button" disabled={loading}>
+            <button className="primary-button" disabled={loading || !greenhouses.length}>
               <ClipboardCheck size={18} />
               {loading ? "生成中..." : "生成巡田报告"}
             </button>

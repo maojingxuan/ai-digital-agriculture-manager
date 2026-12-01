@@ -1,8 +1,8 @@
 """sherpa-onnx 离线 TTS 常驻服务。
 协议（全部走原始 buffer，避免 Windows 编码问题）：
   - 启动加载完模型后，向 stdout.buffer 写 b"READY"
-  - 循环从 stdin.buffer 读：4 字节小端 uint32 = UTF-8 文本字节长度，然后是文本内容
-  - 合成后向 stdout.buffer 写：4 字节小端 uint32 = wav 字节长度，然后是 wav 二进制
+  - 从 stdin.buffer 读：小端 uint32 请求 ID、uint32 文本长度，然后是 UTF-8 文本
+  - 向 stdout.buffer 写：相同请求 ID、uint32 音频长度，然后是 WAV 二进制
 
 文本预处理说明：
   这个模型是注音（ㄅㄆㄇ）模型，tokens.txt 只有几十个符号，汉字靠 lexicon.txt 映射。
@@ -215,12 +215,13 @@ def main():
         return buf
 
     while True:
-        len_bytes = read_exact(4)
-        text_len = struct.unpack("<I", len_bytes)[0]
+        request_id, text_len = struct.unpack("<II", read_exact(8))
+        if text_len > 2048:
+            raise ValueError("TTS request too large")
         text_bytes = read_exact(text_len)
         raw_text = text_bytes.decode("utf-8", errors="replace").strip()
         if not raw_text:
-            out.write(struct.pack("<I", 0))
+            out.write(struct.pack("<II", request_id, 0))
             out.flush()
             continue
 
@@ -228,7 +229,7 @@ def main():
         if not text:
             sys.stderr.write("TTS skipped: text empty after normalize\n")
             sys.stderr.flush()
-            out.write(struct.pack("<I", 0))
+            out.write(struct.pack("<II", request_id, 0))
             out.flush()
             continue
 
@@ -245,13 +246,13 @@ def main():
                 wf.setframerate(audio.sample_rate)
                 wf.writeframes(pcm)
             wav_bytes = wav_buf.getvalue()
-            out.write(struct.pack("<I", len(wav_bytes)))
+            out.write(struct.pack("<II", request_id, len(wav_bytes)))
             out.write(wav_bytes)
             out.flush()
         except Exception as e:
             sys.stderr.write(f"TTS error: {e}\n")
             sys.stderr.flush()
-            out.write(struct.pack("<I", 0))
+            out.write(struct.pack("<II", request_id, 0))
             out.flush()
 
 

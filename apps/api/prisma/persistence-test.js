@@ -37,7 +37,7 @@ async function main() {
       }, user.id);
       const patrol = await service.createPatrol({
         id: `test_patrol_${suffix}`,
-        plotName: "1号番茄智慧大棚",
+        greenhouseId: "demo-gh-1",
         cropName: "番茄",
         growthStatus: "测试长势",
         anomalies: ["测试异常"],

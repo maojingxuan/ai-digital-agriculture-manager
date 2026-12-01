@@ -1,5 +1,6 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { AuthUser } from "./authService.js";
+import { ownedGreenhouses } from "./greenhouseAccess.js";
 
 const commandByDeviceType: Record<string, string[]> = {
   ventilation: ["open_ventilation", "close_ventilation"],
@@ -10,15 +11,16 @@ const commandByDeviceType: Record<string, string[]> = {
 export class DeviceControlService {
   constructor(private readonly prisma: PrismaClient) {}
 
-  async listDevices() {
+  async listDevices(userId: string, isAdmin: boolean) {
     const devices = await this.prisma.device.findMany({
+      where: { greenhouse: ownedGreenhouses(userId, isAdmin) },
       include: { greenhouse: { select: { id: true, name: true } } },
       orderBy: [{ greenhouse: { name: "asc" } }, { name: "asc" }]
     });
 
     // 每个设备最近一次“开启”命令的时间
     const latestOpened = await this.prisma.deviceCommand.findMany({
-      where: { command: { startsWith: "open_" }, executionStatus: "success" },
+      where: { deviceId: { in: devices.map((device) => device.id) }, command: { startsWith: "open_" }, executionStatus: "success" },
       select: { deviceId: true, executedAt: true },
       orderBy: { executedAt: "desc" }
     });

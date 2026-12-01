@@ -1,192 +1,113 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import { projectRootDir, voicePythonExecutable } from "../config/paths.js";
+import { pythonEnvironment } from "../config/pythonEnvironment.js";
+import { runModel } from "./modelBudget.js";
 
-interface PendingReq {
-  resolve: (wav: Buffer) => void;
-  reject: (err: Error) => void;
-  timer: NodeJS.Timeout;
-}
+type Worker = {
+  process: ChildProcessWithoutNullStreams;
+  ready: Promise<void>;
+  buffer: Buffer;
+  pending?: { id: number; finish: (error?: Error, wav?: Buffer) => void };
+};
 
-interface QueueItem {
-  text: string;
-  resolve: (wav: Buffer) => void;
-  reject: (err: Error) => void;
-}
-
-/**
- * sherpa-onnx 离线 TTS 常驻进程。
- * 请求串行排队，避免并发导致协议错乱。
- */
 export class SherpaTtsService {
-  private static readonly MAX_QUEUE_LENGTH = 20;
-  private pythonExec: string;
-  private scriptPath: string;
-  private proc: ChildProcess | null = null;
-  private starting: Promise<void> | null = null;
-  private pending: PendingReq | null = null;
-  private queue: QueueItem[] = [];
-  private recvBuf: Buffer = Buffer.alloc(0);
-  private warmingUp = false;
+  private worker?: Worker;
+  private requests = Promise.resolve();
+  private nextId = 0;
 
-  constructor() {
-    this.pythonExec = voicePythonExecutable();
-    this.scriptPath = path.join(
-      projectRootDir,
-      "apps",
-      "api",
-      "scripts",
-      "sherpa_tts_server.py",
-    );
-  }
+  private start(): Worker {
+    if (this.worker) return this.worker;
+    const python = voicePythonExecutable();
+    const script = path.join(projectRootDir, "apps/api/scripts/sherpa_tts_server.py");
+    const proc = spawn(python, ["-I", script], { env: pythonEnvironment(python), windowsHide: true });
+    let markReady!: () => void;
+    let rejectReady!: (error: Error) => void;
+    const ready = new Promise<void>((resolve, reject) => { markReady = resolve; rejectReady = reject; });
+    const worker: Worker = { process: proc, ready, buffer: Buffer.alloc(0) };
+    this.worker = worker;
+    let initialized = false;
+    const startupTimer = setTimeout(() => stop(new Error("TTS 模型加载超时")), 30_000);
 
-  private spawnProcess(): Promise<void> {
-    if (this.proc && !this.proc.killed) return Promise.resolve();
-    if (this.starting) return this.starting;
-
-    console.log("[TTS] starting Python process...");
-    this.starting = new Promise<void>((resolve, reject) => {
-      const proc = spawn(this.pythonExec, [this.scriptPath], {
-        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
-        windowsHide: true,
-      });
-      this.proc = proc;
-      this.recvBuf = Buffer.alloc(0);
-
-      let stderrBuf = "";
-      proc.stderr.on("data", (d: Buffer) => {
-        const s = d.toString("utf-8");
-        stderrBuf += s;
-        console.error("[TTS py]", s.trim());
-      });
-
-      let readySeen = false;
-      const onStdout = (chunk: Buffer) => {
-        this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
-        if (!readySeen) {
-          const idx = this.recvBuf.indexOf("READY");
-          if (idx >= 0) {
-            readySeen = true;
-            this.recvBuf = this.recvBuf.slice(idx + 5);
-            proc.stdout.off("data", onStdout);
-            proc.stdout.on("data", (c: Buffer) => this.onData(c));
-            clearTimeout(timer);
-            console.log("[TTS] model ready");
-            this.starting = null;
-            resolve();
-          }
-        } else {
-          this.tryParseResponse();
+    const stop = (error: Error) => {
+      clearTimeout(startupTimer);
+      if (this.worker !== worker) return;
+      this.worker = undefined;
+      rejectReady(error);
+      worker.pending?.finish(error);
+      proc.kill();
+    };
+    proc.on("error", stop);
+    proc.on("exit", () => stop(new Error("TTS 进程退出")));
+    proc.stdin.on("error", stop);
+    proc.stderr.on("data", (data: Buffer) => console.error("[TTS Python]", data.toString().trim().slice(0, 500)));
+    proc.stdout.on("data", (data: Buffer) => {
+      if (this.worker !== worker) return;
+      worker.buffer = Buffer.concat([worker.buffer, data]);
+      if (!initialized) {
+        if (worker.buffer.length < 5) return;
+        if (worker.buffer.toString("ascii", 0, 5) !== "READY") {
+          stop(new Error("TTS 启动协议错误"));
+          return;
         }
-      };
-      proc.stdout.on("data", onStdout);
-
-      const timer = setTimeout(() => {
-        proc.kill();
-        this.starting = null;
-        reject(new Error(`TTS 模型加载超时: ${stderrBuf.slice(-500)}`));
-      }, 30000);
-
-      proc.on("error", (err) => {
-        clearTimeout(timer);
-        this.starting = null;
-        console.error("[TTS] spawn error:", err.message);
-        reject(new Error(`TTS 进程启动失败: ${err.message}`));
-      });
-
-      proc.on("exit", (code, signal) => {
-        console.log(`[TTS] process exited code=${code} signal=${signal}`);
-        this.starting = null;
-        if (this.pending) {
-          this.pending.reject(
-            new Error(`TTS 进程退出 code=${code}: ${stderrBuf.slice(-300)}`),
-          );
-          this.pending = null;
-        }
-        // 队列里的请求全部失败
-        for (const item of this.queue) {
-          item.reject(new Error("TTS 进程退出"));
-        }
-        this.queue = [];
-        this.proc = null;
-      });
+        worker.buffer = worker.buffer.subarray(5);
+        initialized = true;
+        clearTimeout(startupTimer);
+        markReady();
+      }
+      if (worker.buffer.length === 0) return;
+      if (!worker.pending) return stop(new Error("收到无对应请求的 TTS 响应"));
+      if (worker.buffer.length < 8) return;
+      const id = worker.buffer.readUInt32LE(0);
+      const size = worker.buffer.readUInt32LE(4);
+      if (id !== worker.pending.id || size > 16 * 1024 ** 2 || worker.buffer.length > size + 8) {
+        return stop(new Error("TTS 请求关联或响应大小无效"));
+      }
+      if (worker.buffer.length < size + 8) return;
+      const wav = worker.buffer.subarray(8);
+      worker.buffer = Buffer.alloc(0);
+      if (size === 0) worker.pending.finish(new Error("TTS 合成失败"));
+      else worker.pending.finish(undefined, wav);
     });
-
-    return this.starting;
+    return worker;
   }
 
-  private onData(chunk: Buffer) {
-    this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
-    this.tryParseResponse();
-  }
-
-  private tryParseResponse() {
-    while (this.pending && this.recvBuf.length >= 4) {
-      const wavLen = this.recvBuf.readUInt32LE(0);
-      if (this.recvBuf.length < 4 + wavLen) break;
-      const wav = this.recvBuf.slice(4, 4 + wavLen);
-      this.recvBuf = this.recvBuf.slice(4 + wavLen);
-      const req = this.pending;
-      clearTimeout(req.timer);
-      this.pending = null;
-      if (wavLen === 0) {
-        req.reject(new Error("TTS 合成失败"));
-      } else {
-        req.resolve(wav);
-      }
-    }
-    // 处理下一个队列请求
-    this.processQueue();
-  }
-
-  private processQueue() {
-    if (this.pending || !this.proc || !this.proc.stdin) return;
-    const item = this.queue.shift();
-    if (!item) return;
-
-    const textBuf = Buffer.from(item.text, "utf-8");
-    const header = Buffer.alloc(4);
-    header.writeUInt32LE(textBuf.length, 0);
-
-    const timer = setTimeout(() => {
-      if (this.pending) {
-        this.pending = null;
-        item.reject(new Error("TTS 合成超时"));
-      }
-    }, 60000);
-
-    this.pending = { resolve: item.resolve, reject: item.reject, timer };
-    this.proc.stdin.write(header);
-    this.proc.stdin.write(textBuf);
+  private async send(text: string): Promise<Buffer> {
+    const worker = this.start();
+    await worker.ready;
+    if (this.worker !== worker) throw new Error("TTS 进程已退出");
+    const id = this.nextId = (this.nextId + 1) >>> 0;
+    const payload = Buffer.from(text, "utf8");
+    const header = Buffer.alloc(8);
+    header.writeUInt32LE(id, 0);
+    header.writeUInt32LE(payload.length, 4);
+    return new Promise<Buffer>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.worker = undefined;
+        worker.process.kill();
+        worker.pending?.finish(new Error("TTS 合成超时"));
+      }, 60_000);
+      worker.pending = { id, finish: (error, wav) => {
+        clearTimeout(timer);
+        worker.pending = undefined;
+        if (error) reject(error);
+        else resolve(wav!);
+      } };
+      worker.process.stdin.write(Buffer.concat([header, payload]));
+    });
   }
 
   async warmup() {
-    if (this.warmingUp) return;
-    this.warmingUp = true;
-    try {
-      await this.spawnProcess();
-      // warmup 直接走队列，和用户请求串行
-      await this.synthesize("你好").catch((e) =>
-        console.error("[TTS] warmup failed:", e.message),
-      );
-    } catch (e: any) {
-      console.error("[TTS] warmup error:", e.message);
-    }
+    await this.start().ready;
   }
 
   async synthesize(text: string): Promise<Buffer> {
     const trimmed = text.trim().slice(0, 500);
     if (!trimmed) throw new Error("合成文本为空");
-
-    await this.spawnProcess();
-
-    return new Promise<Buffer>((resolve, reject) => {
-      if (this.queue.length >= SherpaTtsService.MAX_QUEUE_LENGTH) {
-        reject(new Error("TTS 请求队列已满，请稍后重试"));
-        return;
-      }
-      this.queue.push({ text: trimmed, resolve, reject });
-      this.processQueue();
+    return runModel("tts", () => {
+      const request = this.requests.then(() => this.send(trimmed));
+      this.requests = request.then(() => undefined, () => undefined);
+      return request;
     });
   }
 }

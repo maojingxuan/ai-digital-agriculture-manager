@@ -9,6 +9,8 @@ import type {
 import type { DiagnosisRecord, GreenhouseSummary, PatrolReport, Product, RiskLevel, VideoDiagnosisRecord, VideoKeyFrame, YoloDetection } from "@agri/shared";
 import { getComprehensiveStatus } from "./sensorSimulator.js";
 import { signMediaUrl } from "./mediaAuth.js";
+import { getGreenhouses } from "./sensorSimulator.js";
+import { GreenhouseAccessError, ownedGreenhouses, sharedDemoIds, visibleGreenhouse } from "./greenhouseAccess.js";
 
 export interface CreateProductInput {
   name: string;
@@ -21,7 +23,7 @@ export interface CreateProductInput {
 
 export interface CreatePatrolInput {
   id: string;
-  plotName: string;
+  greenhouseId: string;
   cropName: string;
   imageUrl?: string;
   growthStatus: string;
@@ -125,18 +127,21 @@ const mapProduct = (record: ProductWithTraces): Product => ({
 export class PersistenceService {
   constructor(private readonly prisma: PrismaClient) {}
 
-  private async findCrop(name: string, greenhouseId?: string) {
+  private async findCrop(name: string, scope: Prisma.CropWhereInput) {
     return this.prisma.crop.findFirst({
       where: {
         name,
-        ...(greenhouseId ? { greenhouseId } : {})
+        ...scope,
       },
       orderBy: { createdAt: "asc" }
     });
   }
 
-  private async findProductCrop(name: string, category: string) {
-    const crops = await this.prisma.crop.findMany({ orderBy: { createdAt: "asc" } });
+  private async findProductCrop(name: string, category: string, ownerId: string) {
+    const crops = await this.prisma.crop.findMany({
+      where: { greenhouse: ownedGreenhouses(ownerId, false) },
+      orderBy: { createdAt: "asc" },
+    });
     return crops.find((crop) => name.includes(crop.name) || category.includes(crop.name));
   }
 
@@ -144,7 +149,7 @@ export class PersistenceService {
     record: DiagnosisRecord & Partial<VideoDiagnosisRecord>,
     userId: string,
   ): Promise<DiagnosisRecord> {
-    const crop = await this.findCrop(record.cropType);
+    const crop = await this.findCrop(record.cropType, { greenhouse: ownedGreenhouses(userId, false) });
     const saved = await this.prisma.diseaseDiagnosis.create({
       data: {
         id: record.id,
@@ -186,29 +191,25 @@ export class PersistenceService {
     return records.map(mapDiagnosis);
   }
 
-  async createPatrol(input: CreatePatrolInput, userId: string): Promise<PatrolReport> {
-    const namedGreenhouse = await this.prisma.greenhouse.findFirst({
-      where: { name: input.plotName },
-      orderBy: { createdAt: "asc" }
-    });
-    const cropGreenhouse = namedGreenhouse ? undefined : await this.prisma.greenhouse.findFirst({
-      where: { crops: { some: { name: input.cropName } } },
-      orderBy: { createdAt: "asc" }
-    });
-    const greenhouse = namedGreenhouse ?? cropGreenhouse ?? await this.prisma.greenhouse.findFirst({
-      orderBy: { createdAt: "asc" }
-    });
-    if (!greenhouse) {
-      throw new Error("数据库中没有地块，请先运行 npm run db:seed 初始化种子数据。");
+  async createPatrol(input: CreatePatrolInput, userId: string, admin = false): Promise<PatrolReport> {
+    const greenhouse = await visibleGreenhouse(this.prisma, input.greenhouseId, userId, admin);
+    if (!greenhouse) throw new GreenhouseAccessError("大棚不存在或当前账号无权访问。");
+    const demo = getGreenhouses().some((item) => item.id === greenhouse.id);
+    const greenhouseId = demo ? `simulation-${greenhouse.id}` : greenhouse.id;
+    if (demo) {
+      await this.prisma.greenhouse.upsert({
+        where: { id: greenhouseId }, update: {},
+        create: { id: greenhouseId, name: greenhouse.name, ownerId: userId },
+      });
     }
-    const crop = await this.findCrop(input.cropName, greenhouse.id);
+    const crop = await this.findCrop(input.cropName, { greenhouseId });
     const saved = await this.prisma.patrolRecord.create({
       data: {
         id: input.id,
         userId,
-        greenhouseId: greenhouse.id,
+        greenhouseId,
         cropId: crop?.id,
-        plotName: input.plotName,
+        plotName: greenhouse.name,
         cropName: input.cropName,
         imageUrl: input.imageUrl,
         growthStatus: input.growthStatus,
@@ -224,7 +225,10 @@ export class PersistenceService {
 
   async listPatrols(userId: string, isAdmin: boolean): Promise<PatrolReport[]> {
     const records = await this.prisma.patrolRecord.findMany({
-      where: isAdmin ? undefined : { userId },
+      where: isAdmin ? undefined : { userId, OR: [
+        { greenhouse: ownedGreenhouses(userId, false) },
+        { greenhouseId: { in: sharedDemoIds } },
+      ] },
       orderBy: { createdAt: "desc" },
       take: 200
     });
@@ -232,7 +236,7 @@ export class PersistenceService {
   }
 
   async createProduct(input: CreateProductInput & { description: string; avatarScript: string }, ownerId: string): Promise<Product> {
-    const crop = await this.findProductCrop(input.name, input.category);
+    const crop = await this.findProductCrop(input.name, input.category, ownerId);
     const harvestTime = input.harvestTime ? new Date(input.harvestTime) : undefined;
     if (harvestTime && Number.isNaN(harvestTime.getTime())) {
       throw new Error("采收时间格式无效，请重新填写。");
@@ -289,9 +293,9 @@ export class PersistenceService {
     return result.count;
   }
 
-  async listGreenhouses(): Promise<GreenhouseSummary[]> {
+  async listGreenhouses(userId: string, isAdmin: boolean): Promise<GreenhouseSummary[]> {
     const rows = await this.prisma.greenhouse.findMany({
-      where: { id: { not: { startsWith: "simulation-" } } },
+      where: { id: { not: { startsWith: "simulation-" } }, ...ownedGreenhouses(userId, isAdmin) },
       select: { id: true, name: true, location: true, area: true },
       orderBy: { createdAt: "asc" }
     });
@@ -326,6 +330,7 @@ export class PersistenceService {
   }
 
   async deleteGreenhouse(id: string): Promise<boolean> {
+    if (id.startsWith("simulation-")) return false;
     try {
       await this.prisma.$transaction([
         this.prisma.deviceCommand.deleteMany({

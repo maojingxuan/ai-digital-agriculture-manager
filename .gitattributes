@@ -1,0 +1,2 @@
+apps/api/scripts/yolo_inference.py text eol=lf
+apps/api/scripts/yolo_video_diagnosis.py text eol=lf

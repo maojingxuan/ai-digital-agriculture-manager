@@ -1,4 +1,5 @@
 import path from "node:path";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const configDir = path.dirname(fileURLToPath(import.meta.url));
@@ -19,7 +20,9 @@ export function voicePythonExecutable(): string {
     const root = path.isAbsolute(environment)
       ? environment
       : path.resolve(projectRootDir, environment);
-    return path.join(root, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+    if (process.platform !== "win32") return path.join(root, "bin/python");
+    const conda = path.join(root, "python.exe");
+    return existsSync(conda) ? conda : path.join(root, "Scripts/python.exe");
   }
   return "python";
 }

@@ -75,7 +75,7 @@ async function main() {
   try {
     await prisma.$transaction(async (transaction) => {
       const devices = new DeviceControlService(transaction);
-      const device = (await devices.listDevices())[0];
+      const device = (await devices.listDevices(adminLogin.user.id, true))[0];
       assert.ok(device, "A seeded device is required for the authorization test");
       const command = `open_${device.deviceType}`;
 

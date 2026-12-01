@@ -34,9 +34,21 @@ import { registerPatrolDemoRoutes } from "./routes/patrolDemoRoutes.js";
 import { ttsService } from "./services/ttsService.js";
 import { asrService, asrModelReady } from "./services/asrService.js";
 import { createRateLimit } from "./middleware/rateLimit.js";
+import { modelUser, ModelBudgetError } from "./services/modelBudget.js";
+import { GreenhouseAccessError, visibleGreenhouse } from "./services/greenhouseAccess.js";
+import { UploadQuotaError, UploadStorage } from "./services/uploadStorage.js";
+import { RecordRetention } from "./services/recordRetention.js";
 
 const app = express();
 const port = Number(process.env.API_PORT ?? 3001);
+const bindHost = process.env.API_BIND_HOST?.trim() || "127.0.0.1";
+const httpsEnabled = process.env.HTTPS_ENABLED?.trim().toLowerCase() === "true";
+if (!httpsEnabled && !["127.0.0.1", "::1"].includes(bindHost)) {
+  throw new Error("API 对外监听必须启用 HTTPS；也可在回环地址前部署 HTTPS 反向代理。");
+}
+const trustedProxies = (process.env.API_TRUSTED_PROXIES ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+if (trustedProxies.some((value) => /\/0$/.test(value))) throw new Error("API_TRUSTED_PROXIES 必须限定可信代理网段。");
+if (trustedProxies.length) app.set("trust proxy", trustedProxies);
 
 const uploadDir = resolveApiPath(process.env.UPLOAD_DIR, "uploads");
 if (!fs.existsSync(uploadDir)) {
@@ -70,10 +82,14 @@ const DOC_UPLOAD_POLICY: UploadPolicy = {
   allowUnknownMime: true // 文本类常被客户端标为 application/octet-stream 或空，按扩展名兜底
 };
 
-function makeUploader(policy: UploadPolicy) {
-  return multer({
-    dest: uploadDir,
-    limits: { fileSize: policy.maxSize, files: 1 },
+const uploadStorage = new UploadStorage(uploadDir, prisma);
+const recordRetention = new RecordRetention(prisma);
+type UploadLease = Awaited<ReturnType<typeof uploadStorage.reserve>>;
+
+function withUpload(policy: UploadPolicy, field: string, handler: (req: express.Request, res: express.Response, lease: UploadLease) => Promise<void>, outputBytes = 0) {
+  const parse = multer({
+    storage: multer.diskStorage({ destination: (req, _file, callback) => callback(null, uploadDestination.get(req)!) }),
+    limits: { fileSize: policy.maxSize, files: 1, fields: 8, fieldSize: 16 * 1024, parts: 10 },
     fileFilter: (_req, file, cb) => {
       const ext = path.extname(file.originalname).toLowerCase();
       const mime = (file.mimetype ?? "").toLowerCase();
@@ -88,10 +104,51 @@ function makeUploader(policy: UploadPolicy) {
       }
       cb(new Error(`文件内容与扩展名不匹配：${file.originalname || "未知文件"}`));
     }
-  });
+  }).single(field);
+  return async (req: express.Request, res: express.Response) => {
+    let lease: UploadLease | undefined;
+    const release = () => {
+      uploadDestination.delete(req);
+      lease?.release();
+      lease = undefined;
+    };
+    try {
+      lease = await uploadStorage.reserve(req.auth!.id, policy.maxSize + outputBytes);
+      uploadDestination.set(req, lease.dir);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onAborted = () => reject(new Error("上传连接已断开。"));
+          req.once("aborted", onAborted);
+          parse(req, res, (error) => {
+            req.off("aborted", onAborted);
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      } catch (error) {
+        release();
+        if (!req.aborted) uploadErrorHandler(error, res);
+        return;
+      }
+      await handler(req, res, lease);
+    } catch (error) {
+      release();
+      if (error instanceof UploadQuotaError) res.status(error.status).json({ message: error.message });
+      else if (error instanceof ModelBudgetError) res.status(429).json({ message: error.message });
+      else if (error instanceof GreenhouseAccessError) res.status(404).json({ message: error.message });
+      else {
+        console.error("[Upload]", error);
+        res.status(500).json({ message: "上传处理失败，请稍后重试。" });
+      }
+    } finally {
+      release();
+    }
+  };
 }
 
-function uploadErrorHandler(err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) {
+const uploadDestination = new WeakMap<express.Request, string>();
+
+function uploadErrorHandler(err: unknown, res: express.Response) {
   if (err instanceof multer.MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
       res.status(413).json({ message: "文件超过大小限制，请压缩后重试。" });
@@ -103,9 +160,6 @@ function uploadErrorHandler(err: unknown, _req: express.Request, res: express.Re
   res.status(400).json({ message: err instanceof Error ? err.message : "上传失败。" });
 }
 
-const uploadImage = makeUploader(IMAGE_UPLOAD_POLICY);
-const uploadVideo = makeUploader(VIDEO_UPLOAD_POLICY);
-const uploadDoc = makeUploader(DOC_UPLOAD_POLICY);
 const knowledgeService = new KnowledgeService(prisma);
 const retrievalService = new RetrievalService(prisma, undefined, llmService);
 const yoloDiagnosisService = new YoloDiagnosisService(retrievalService, llmService);
@@ -115,7 +169,17 @@ const authService = new AuthService(prisma);
 const deviceControlService = new DeviceControlService(prisma);
 const agentTools = new AgentToolRegistry(prisma, retrievalService);
 const zhinongAgent = new ZhinongAgentService(prisma, agentTools);
-const loginAttempts = new Map<string, { failures: number; blockedUntil: number }>();
+const loginAttempts = new Map<string, { failures: number; expiresAt: number }>();
+const loginWindow = 15 * 60 * 1000;
+function currentLoginAttempt(key: string) {
+  const attempt = loginAttempts.get(key);
+  if (attempt && attempt.expiresAt > Date.now()) return attempt;
+  loginAttempts.delete(key);
+  return undefined;
+}
+setInterval(() => {
+  for (const key of loginAttempts.keys()) currentLoginAttempt(key);
+}, loginWindow).unref();
 const loginRateLimit = createRateLimit({ name: "auth-login", maxRequests: 30, windowMs: 15 * 60 * 1000 });
 const registerRateLimit = createRateLimit({ name: "auth-register", maxRequests: 5, windowMs: 15 * 60 * 1000 });
 const aiQueryRateLimit = createRateLimit({ name: "ai-query", maxRequests: 30, windowMs: 60 * 1000 });
@@ -123,6 +187,7 @@ const imageDiagnosisRateLimit = createRateLimit({ name: "image-diagnosis", maxRe
 const videoDiagnosisRateLimit = createRateLimit({ name: "video-diagnosis", maxRequests: 3, windowMs: 10 * 60 * 1000 });
 const ttsRateLimit = createRateLimit({ name: "tts", maxRequests: 30, windowMs: 60 * 1000 });
 const asrRateLimit = createRateLimit({ name: "asr", maxRequests: 60, windowMs: 60 * 1000 });
+const patrolRateLimit = createRateLimit({ name: "patrol", maxRequests: 15, windowMs: 60 * 1000 });
 
 // CORS 白名单：仅允许前端开发服务器（Vite 5173）及通过 CORS_ALLOWED_ORIGINS 环境变量追加的来源
 const allowedOrigins = new Set([
@@ -154,10 +219,11 @@ const mediaGate = (req: express.Request, res: express.Response, next: express.Ne
     res.status(403).json({ message: "媒体链接无效或已过期，请刷新页面后重试。" });
     return;
   }
+  res.setHeader("Cache-Control", "private, no-store");
   next();
 };
-app.use("/uploads", mediaGate, express.static(uploadDir));
-app.use("/api/uploads", mediaGate, express.static(uploadDir));
+app.use("/uploads", mediaGate, express.static(uploadDir, { cacheControl: false, index: false, redirect: false }));
+app.use("/api/uploads", mediaGate, express.static(uploadDir, { cacheControl: false, index: false, redirect: false }));
 
 const now = () => new Date().toISOString();
 const id = (prefix: string) => `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
@@ -193,24 +259,18 @@ app.get("/api/health", (_req, res) => {
 
 app.post("/api/auth/login", loginRateLimit, async (req, res) => {
   const parsed = z.object({
-    identifier: z.string().trim().min(1),
-    password: z.string().min(8),
+    identifier: z.string().trim().min(1).max(254),
+    password: z.string().min(8).max(1024),
     rememberPassword: z.boolean().optional()
   }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ message: "请输入账号和至少8位密码。" });
     return;
   }
-  const attemptKey = `${req.ip}:${parsed.data.identifier.toLowerCase()}`;
-  const attempt = loginAttempts.get(attemptKey);
-  if (attempt && attempt.blockedUntil > Date.now()) {
-    void logSecurityEvent({
-      eventType: "login_blocked",
-      identifier: parsed.data.identifier,
-      ip: req.ip,
-      success: false,
-      detail: "登录失败次数过多，15分钟锁定"
-    });
+  const attemptKey = JSON.stringify([req.ip, parsed.data.identifier.toLowerCase()]);
+  const attempt = currentLoginAttempt(attemptKey);
+  if (attempt && attempt.failures >= 5) {
+    res.setHeader("Retry-After", Math.max(1, Math.ceil((attempt.expiresAt - Date.now()) / 1000)));
     res.status(429).json({ message: "登录失败次数过多，请15分钟后再试。" });
     return;
   }
@@ -231,11 +291,15 @@ app.post("/api/auth/login", loginRateLimit, async (req, res) => {
     res.json(result);
   } catch (error) {
     if (error instanceof AuthenticationError) {
-      const failures = (attempt?.failures ?? 0) + 1;
-      loginAttempts.set(attemptKey, {
-        failures,
-        blockedUntil: failures >= 5 ? Date.now() + 15 * 60 * 1000 : 0
-      });
+      const previous = currentLoginAttempt(attemptKey);
+      if (previous) previous.failures += 1;
+      else {
+        if (loginAttempts.size >= 10_000) {
+          const oldest = loginAttempts.keys().next().value;
+          if (oldest) loginAttempts.delete(oldest);
+        }
+        loginAttempts.set(attemptKey, { failures: 1, expiresAt: Date.now() + loginWindow });
+      }
       void logSecurityEvent({
         eventType: "login_failure",
         identifier: parsed.data.identifier,
@@ -291,6 +355,7 @@ app.post("/api/auth/register", registerRateLimit, async (req, res) => {
 });
 
 app.use("/api", createAuthenticate(authService));
+app.use("/api", (req, _res, next) => modelUser.run(req.auth!.id, next));
 
 app.get("/api/auth/me", (req, res) => {
   res.json(req.auth);
@@ -352,9 +417,9 @@ app.put("/api/llm/provider", requireAdmin, (req, res) => {
   }
 });
 
-app.get("/api/greenhouses", async (_req, res) => {
+app.get("/api/greenhouses", async (req, res) => {
   const demo = getGreenhouses();
-  const custom = await persistenceService.listGreenhouses();
+  const custom = await persistenceService.listGreenhouses(req.auth!.id, req.auth!.role === "admin");
   res.json([...demo, ...custom]);
 });
 
@@ -407,29 +472,36 @@ function parseHours(raw: unknown, fallback = 24, min = 1, max = 720): number {
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
-app.get("/api/sensors", (req, res) => {
+const authorizeSensorGreenhouse: express.RequestHandler = async (req, res, next) => {
+  const greenhouseId = String(req.query.greenhouseId ?? "");
+  const greenhouse = await visibleGreenhouse(prisma, greenhouseId || getGreenhouses()[0].id, req.auth!.id, req.auth!.role === "admin");
+  if (!greenhouse) {
+    res.status(404).json({ message: "大棚不存在或当前账号无权访问。" });
+    return;
+  }
+  res.locals.greenhouse = greenhouse;
+  next();
+};
+
+app.get("/api/sensors", authorizeSensorGreenhouse, (req, res) => {
   res.json(getSensors(String(req.query.greenhouseId ?? "")));
 });
 
-app.get("/api/sensor-data/realtime", (req, res) => {
+app.get("/api/sensor-data/realtime", authorizeSensorGreenhouse, (req, res) => {
   res.json(getRealtimeSnapshot(String(req.query.greenhouseId ?? "")));
 });
 
-app.get("/api/sensor-data/history", (req, res) => {
+app.get("/api/sensor-data/history", authorizeSensorGreenhouse, (req, res) => {
   res.json(getHistory(String(req.query.greenhouseId ?? ""), parseHours(req.query.hours)));
 });
 
-app.get("/api/sensor-data/anomalies", (req, res) => {
+app.get("/api/sensor-data/anomalies", authorizeSensorGreenhouse, (req, res) => {
   res.json(getAnomalies(String(req.query.greenhouseId ?? ""), parseHours(req.query.hours)));
 });
 
-app.get("/api/dashboard/environment", async (req, res) => {
-  const greenhouseId = String(req.query.greenhouseId ?? "");
-  const isBuiltIn = getGreenhouses().some((item) => item.id === greenhouseId);
-  const customGreenhouse = isBuiltIn
-    ? undefined
-    : (await persistenceService.listGreenhouses()).find((item) => item.id === greenhouseId);
-  res.json(getDashboard(greenhouseId, new Date(), customGreenhouse));
+app.get("/api/dashboard/environment", authorizeSensorGreenhouse, (_req, res) => {
+  const greenhouse = res.locals.greenhouse;
+  res.json(getDashboard(greenhouse.id, new Date(), greenhouse));
 });
 
 app.get("/api/agriculture-data/current", (_req, res) => {
@@ -506,7 +578,7 @@ app.post("/api/knowledge/documents", requireAdmin, async (req, res) => {
   }
 });
 
-app.post("/api/knowledge/upload", requireAdmin, uploadDoc.single("file"), async (req: express.Request, res: express.Response) => {
+app.post("/api/knowledge/upload", requireAdmin, withUpload(DOC_UPLOAD_POLICY, "file", async (req, res) => {
   if (!req.file) {
     res.status(400).json({ message: "请上传知识文档。" });
     return;
@@ -521,11 +593,11 @@ app.post("/api/knowledge/upload", requireAdmin, uploadDoc.single("file"), async 
   } catch (error) {
     res.status(400).json({ message: error instanceof Error ? error.message : "文档解析失败。" });
   }
-}, uploadErrorHandler);
+}));
 
 app.get("/api/knowledge/search", async (req, res) => {
   const query = String(req.query.query ?? "");
-  if (!query.trim()) {
+  if (!query.trim() || query.length > 2000) {
     res.status(400).json({ message: "请输入检索问题。" });
     return;
   }
@@ -537,8 +609,8 @@ app.get("/api/knowledge/search", async (req, res) => {
 
 app.post("/api/knowledge/answer", aiQueryRateLimit, async (req, res) => {
   const schema = z.object({
-    query: z.string().min(1),
-    topK: z.number().int().positive().optional(),
+    query: z.string().trim().min(1).max(2000),
+    topK: z.number().int().positive().max(10).optional(),
     minScore: z.number().min(0).max(1).optional()
   });
   const parsed = schema.safeParse(req.body);
@@ -555,6 +627,11 @@ app.get("/api/knowledge/retrieval-logs", requireAdmin, async (req, res) => {
   const limit = Number(req.query.limit ?? 20);
   // limit 钳制在 1~500，防止一次拉取全量日志
   res.json(await retrievalService.listLogs(Number.isFinite(limit) ? Math.min(500, Math.max(1, Math.floor(limit))) : 20));
+});
+
+app.delete("/api/knowledge/retrieval-logs/:id", requireAdmin, async (req, res) => {
+  const deleted = await prisma.knowledgeRetrievalLog.deleteMany({ where: { id: String(req.params.id) } });
+  res.status(deleted.count ? 204 : 404).end();
 });
 
 // 安全事件审计查询：仅管理员；支持按事件类型过滤；limit 钳制 1~500；顺带清理 90 天前过期事件
@@ -586,7 +663,7 @@ app.get("/api/agent/tools", (_req, res) => {
 
 app.post("/api/agent/chat", aiQueryRateLimit, async (req, res) => {
   const schema = z.object({
-    message: z.string().min(1),
+    message: z.string().trim().min(1).max(2000),
     conversationId: z.string().optional(),
     confirmExecution: z.boolean().optional(),
     imageUrl: z.string().optional()
@@ -618,8 +695,8 @@ app.post("/api/agent/chat", aiQueryRateLimit, async (req, res) => {
   }
 });
 
-app.get("/api/devices", async (_req, res) => {
-  res.json(await deviceControlService.listDevices());
+app.get("/api/devices", async (req, res) => {
+  res.json(await deviceControlService.listDevices(req.auth!.id, req.auth!.role === "admin"));
 });
 
 app.get("/api/device-commands", requireAdmin, async (req, res) => {
@@ -651,9 +728,9 @@ app.post("/api/devices/:id/commands", requireAdmin, async (req, res) => {
   }
 });
 
-app.post("/api/diagnosis", imageDiagnosisRateLimit, uploadImage.single("image"), async (req: express.Request, res: express.Response) => {
-  const cropType = String(req.body.cropType ?? "未知作物");
-  const symptomDescription = req.body.symptomDescription ? String(req.body.symptomDescription) : undefined;
+app.post("/api/diagnosis", imageDiagnosisRateLimit, withUpload(IMAGE_UPLOAD_POLICY, "image", async (req, res, lease) => {
+  const cropType = String(req.body?.cropType ?? "未知作物").slice(0, 120);
+  const symptomDescription = typeof req.body?.symptomDescription === "string" ? req.body.symptomDescription.slice(0, 2000) : undefined;
 
   try {
     const record = await yoloDiagnosisService.diagnose({
@@ -662,22 +739,45 @@ app.post("/api/diagnosis", imageDiagnosisRateLimit, uploadImage.single("image"),
       symptomDescription
     });
 
-    res.json(await persistenceService.saveDiagnosis(record, req.auth!.id));
+    lease.publish();
+    const saved = await persistenceService.saveDiagnosis(record, req.auth!.id);
+    lease.keep();
+    res.json(saved);
   } catch (error) {
+    if (error instanceof UploadQuotaError || error instanceof ModelBudgetError) throw error;
     console.error("[Diagnosis Error]", error);
     res.status(500).json({
       message: "农业问诊诊断失败，请检查模型与服务状态。"
     });
   }
-}, uploadErrorHandler);
+}, 8 * 1024 ** 2));
 
 app.get("/api/diagnosis", async (req, res) => {
   res.json(await persistenceService.listDiagnoses(req.auth!.id, req.auth!.role === "admin"));
 });
 
-app.post("/api/diagnosis/video", videoDiagnosisRateLimit, uploadVideo.single("video"), async (req: express.Request, res: express.Response) => {
-  const cropType = String(req.body.cropType ?? "未知作物");
-  const symptomDescription = req.body.symptomDescription ? String(req.body.symptomDescription) : undefined;
+function deleteRecord(kind: "diagnosis" | "patrol"): express.RequestHandler {
+  return async (req, res) => {
+    const id = String(req.params.id);
+    const { id: userId, role } = req.auth!;
+    const record = kind === "diagnosis"
+      ? await recordRetention.deleteDiagnosis(id, userId, role === "admin")
+      : await recordRetention.deletePatrol(id, userId, role === "admin");
+    if (!record) {
+      res.status(404).json({ message: "记录不存在或当前账号无权删除。" });
+      return;
+    }
+    await uploadStorage.removeRecordMedia(record).catch((error) => console.error("[Storage] 已排队进行定期清理", error));
+    res.status(204).end();
+  };
+}
+
+app.delete("/api/diagnosis/:id", deleteRecord("diagnosis"));
+app.delete("/api/patrols/:id", deleteRecord("patrol"));
+
+app.post("/api/diagnosis/video", videoDiagnosisRateLimit, withUpload(VIDEO_UPLOAD_POLICY, "video", async (req, res, lease) => {
+  const cropType = String(req.body?.cropType ?? "未知作物").slice(0, 120);
+  const symptomDescription = typeof req.body?.symptomDescription === "string" ? req.body.symptomDescription.slice(0, 2000) : undefined;
 
   try {
     // multer 默认存为无扩展名文件，补回原始扩展名，保证原始视频可在线播放
@@ -697,20 +797,32 @@ app.post("/api/diagnosis/video", videoDiagnosisRateLimit, uploadVideo.single("vi
       symptomDescription
     });
 
-    res.json(await persistenceService.saveDiagnosis(record, req.auth!.id));
+    lease.publish();
+    const saved = await persistenceService.saveDiagnosis(record, req.auth!.id);
+    lease.keep();
+    res.json(saved);
   } catch (error) {
+    if (error instanceof UploadQuotaError || error instanceof ModelBudgetError) throw error;
     console.error("[Video Diagnosis Error]", error);
     res.status(500).json({
       message: "视频诊断失败，请检查模型与服务状态。"
     });
   }
-}, uploadErrorHandler);
+}, 64 * 1024 ** 2));
 
-app.post("/api/patrols", uploadImage.single("image"), async (req: express.Request, res: express.Response) => {
-  try {
+app.post("/api/patrols", patrolRateLimit, withUpload(IMAGE_UPLOAD_POLICY, "image", async (req, res, lease) => {
+    const greenhouseId = typeof req.body?.greenhouseId === "string" ? req.body.greenhouseId.trim() : "";
+    if (!greenhouseId || greenhouseId.length > 100) {
+      res.status(400).json({ message: "请选择巡田大棚。" });
+      return;
+    }
+    if (!(await visibleGreenhouse(prisma, greenhouseId, req.auth!.id, req.auth!.role === "admin"))) {
+      throw new GreenhouseAccessError("大棚不存在或当前账号无权访问。");
+    }
+    lease.publish();
     const report = await persistenceService.createPatrol({
       id: id("patrol"),
-      plotName: String(req.body.plotName ?? "未命名地块"),
+      greenhouseId,
       cropName: String(req.body.cropName ?? "未知作物"),
       imageUrl: req.file ? `/uploads/${req.file.filename}` : undefined,
       growthStatus: "整体长势较稳定",
@@ -719,12 +831,10 @@ app.post("/api/patrols", uploadImage.single("image"), async (req: express.Reques
       suggestion: "建议今日完成一次通风巡检，并记录异常区域位置。",
       conclusion: "MVP阶段已生成模拟巡田报告，后续可接入视觉模型进行真实识别。",
       createdAt: now()
-    }, req.auth!.id);
+    }, req.auth!.id, req.auth!.role === "admin");
+    lease.keep();
     res.json(report);
-  } catch (error) {
-    res.status(500).json({ message: error instanceof Error ? error.message : "巡田报告保存失败。" });
-  }
-}, uploadErrorHandler);
+}));
 
 app.get("/api/patrols", async (req, res) => {
   try {
@@ -739,7 +849,7 @@ app.get("/api/products", async (req, res) => {
   res.json(await persistenceService.listProducts(req.auth!.id, req.auth!.role === "admin"));
 });
 
-app.post("/api/products", async (req, res) => {
+app.post("/api/products", aiQueryRateLimit, async (req, res) => {
   const schema = z.object({
     name: z.string().trim().min(1).max(120),
     category: z.string().trim().min(1).max(80),
@@ -759,6 +869,10 @@ app.post("/api/products", async (req, res) => {
   try {
     copy = await productCopyService.generate(parsed.data);
   } catch (error) {
+    if (error instanceof ModelBudgetError) {
+      res.status(429).json({ message: error.message });
+      return;
+    }
     console.error("[Product Copy Error]", error);
     const message = error instanceof Error ? error.message : "农产品文案生成失败。";
     res.status(llmService.isConfigured() ? 502 : 503).json({
@@ -817,6 +931,10 @@ app.post(
       const text = await asrService.recognize(body);
       res.json({ text });
     } catch (error) {
+      if (error instanceof ModelBudgetError) {
+        res.status(429).json({ message: error.message });
+        return;
+      }
       console.error("[ASR Error]", error);
       const message = error instanceof Error ? error.message : "";
       if (message === "ASR_MODEL_MISSING") {
@@ -839,6 +957,10 @@ app.post("/api/tts", ttsRateLimit, async (req, res) => {
     res.setHeader("Content-Type", "audio/wav");
     res.send(wav);
   } catch (error) {
+    if (error instanceof ModelBudgetError) {
+      res.status(429).json({ message: error.message });
+      return;
+    }
     console.error("[TTS Error]", error);
     res.status(500).json({
       message: "离线语音合成失败，请稍后重试。"
@@ -846,8 +968,28 @@ app.post("/api/tts", ttsRateLimit, async (req, res) => {
   }
 });
 
-// 传输层：默认 HTTP（本地开发）；设置 HTTPS_ENABLED=true 并配置 TLS_CERT_PATH/TLS_KEY_PATH 启用 HTTPS
-const httpsEnabled = process.env.HTTPS_ENABLED?.trim().toLowerCase() === "true";
+let maintaining = false;
+async function maintainStorage() {
+  if (maintaining) return;
+  maintaining = true;
+  try {
+    if (process.env.DATA_RETENTION_ENABLED?.trim().toLowerCase() === "true") await recordRetention.expire();
+    await uploadStorage.collectOrphans();
+  } catch (error) {
+    console.error("[Storage] 定期清理失败", error);
+  } finally {
+    maintaining = false;
+  }
+}
+
+function onListening() {
+  console.log(`AI数字农业管家 API listening on ${bindHost}:${port} (${httpsEnabled ? "HTTPS" : "HTTP"})`);
+  void maintainStorage();
+  setInterval(() => void maintainStorage(), 60 * 60_000).unref();
+  ttsService.warmup().catch(() => undefined);
+  asrService.warmup().catch(() => undefined);
+}
+
 if (httpsEnabled) {
   const certPath = process.env.TLS_CERT_PATH?.trim();
   const keyPath = process.env.TLS_KEY_PATH?.trim();
@@ -857,14 +999,7 @@ if (httpsEnabled) {
   }
   https
     .createServer({ cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) }, app)
-    .listen(port, () => {
-      console.log(`AI数字农业管家 API running at https://localhost:${port}`);
-    });
+    .listen(port, bindHost, onListening);
 } else {
-  app.listen(port, () => {
-    console.log(`AI数字农业管家 API running at http://localhost:${port}`);
-    // 后台预热 TTS / ASR 模型，首次用户请求不卡
-    ttsService.warmup().catch(() => undefined);
-    asrService.warmup().catch(() => undefined);
-  });
+  app.listen(port, bindHost, onListening);
 }

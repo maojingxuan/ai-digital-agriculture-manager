@@ -25,6 +25,7 @@ import {
 import { api } from "../services/api";
 
 type CameraState = "idle" | "requesting" | "ready" | "denied" | "unsupported";
+const diagnosisCrop = "玉米";
 
 function DiagnosisCameraPanel(props: {
   onPhotoCapture: (file: File) => void;
@@ -357,7 +358,7 @@ function DiagnosisCameraPanel(props: {
         拍摄时保持光线充足、画面平稳，对准病叶正反面或茎秆；视频自动均匀抽帧 + 场景变化加权提取关键帧。
       </p>
       <small className="camera-note">
-        作物类型与症状描述沿用上方表单，可直接修改。
+        摄像头问诊仅支持玉米。可在上传表单中补充症状描述。
       </small>
     </div>
   );
@@ -374,7 +375,7 @@ export function DiagnosisPage() {
   const [cameraCaptured, setCameraCaptured] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
-  const formRef = useRef<HTMLFormElement | null>(null);
+  const symptomInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const videoResult =
     result && (result as VideoDiagnosisRecord).sourceType === "video"
@@ -431,19 +432,6 @@ export function DiagnosisPage() {
     setResult(null);
   }
 
-  function readFormValue(name: string): string | undefined {
-    const form = formRef.current;
-    if (!form) return undefined;
-    const element = form.elements.namedItem(name);
-    if (
-      element instanceof HTMLInputElement ||
-      element instanceof HTMLTextAreaElement
-    ) {
-      return element.value;
-    }
-    return undefined;
-  }
-
   async function runDiagnosis(
     kind: "photo" | "video",
     file: File,
@@ -452,8 +440,8 @@ export function DiagnosisPage() {
     setResult(null);
     try {
       const formData = new FormData();
-      formData.set("cropType", readFormValue("cropType") ?? "玉米");
-      const symptom = readFormValue("symptomDescription");
+      formData.set("cropType", diagnosisCrop);
+      const symptom = symptomInputRef.current?.value;
       if (symptom) formData.set("symptomDescription", symptom);
       formData.set(kind === "photo" ? "image" : "video", file);
       const record =
@@ -524,20 +512,16 @@ export function DiagnosisPage() {
             }
           />
 
-          <form className="form-panel" ref={formRef} onSubmit={handleSubmit}>
+          <form className="form-panel" onSubmit={handleSubmit}>
             <h2>上传病害样本</h2>
 
             <label>
               作物类型
-              <select name="cropType" defaultValue="玉米">
-                <option value="沃柑">沃柑 (Wogan Mandarin)</option>
-                <option value="甘蔗">甘蔗 (Sugarcane)</option>
-                <option value="玉米">玉米 (Maize)</option>
-              </select>
+              <input type="text" value={diagnosisCrop} readOnly />
             </label>
 
             <label>
-              上传作物叶片或果实照片
+              上传玉米叶片或茎秆照片
               <input
                 ref={fileInputRef}
                 name="image"
@@ -557,7 +541,7 @@ export function DiagnosisPage() {
                 onChange={handleVideoFileChange}
               />
             </label>
-            <p className="diagnosis-video-help">支持 MP4、WebM、MOV、AVI、MPEG，最大 50 MB；系统抽帧并标出疑似病害画面。当前模型主要覆盖玉米 11 类病虫害，其他作物需配套训练模型。</p>
+            <p className="diagnosis-video-help">支持 MP4、WebM、MOV、AVI、MPEG，最大 50 MB。系统抽帧识别 11 类玉米病虫害，并标出疑似病害画面。</p>
 
             {selectedVideoFile && videoPreviewUrl && (
               <div className="video-upload-preview">
@@ -595,6 +579,7 @@ export function DiagnosisPage() {
             <label>
               补充表型与症状描述（可选）
               <textarea
+                ref={symptomInputRef}
                 name="symptomDescription"
                 rows={4}
                 placeholder="例如：叶缘发焦、叶片发黄微卷、出现同心轮纹或暗绿色水渍状霉层..."

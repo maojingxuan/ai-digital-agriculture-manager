@@ -7,6 +7,7 @@ import {
 } from "./sensorSimulator.js";
 import { RetrievalService } from "./retrievalService.js";
 import { greenhouseIdFromText as resolveGreenhouseId } from "./greenhouseResolver.js";
+import { ownedGreenhouses, sharedDemoIds, visibleGreenhouse } from "./greenhouseAccess.js";
 
 export type ToolName =
   | "query_greenhouse_data"
@@ -97,6 +98,12 @@ export class AgentToolRegistry {
     call: ToolCall,
     context: ToolExecutionContext,
   ): Promise<ToolResult> {
+    if (["query_greenhouse_data", "query_sensor_history", "generate_patrol_report", "query_warning"].includes(call.name)) {
+      const greenhouseId = String(call.parameters.greenhouseId ?? pickGreenhouseId(String(call.parameters.userRequest ?? "")));
+      if (!(await visibleGreenhouse(this.prisma, greenhouseId, context.userId, context.userRole === "admin"))) {
+        return { ok: false, data: null, message: "大棚不存在或当前账号无权访问。" };
+      }
+    }
     switch (call.name) {
       case "query_greenhouse_data":
         return this.queryGreenhouseData(call.parameters);
@@ -113,6 +120,7 @@ export class AgentToolRegistry {
       case "query_product":
         return this.queryProduct(call.parameters, context);
       case "control_device":
+        if (context.userRole !== "admin") return { ok: false, data: null, message: "该操作仅限管理员。" };
         return this.controlDevice(call.parameters);
       case "query_warning":
         return this.queryWarning(call.parameters, context);
@@ -361,7 +369,10 @@ export class AgentToolRegistry {
     const warnings = await this.prisma.warning.findMany({
       where: {
         status: "open",
-        ...(context.userRole === "admin" ? {} : { userId: context.userId }),
+        ...(context.userRole === "admin" ? {} : {
+          userId: context.userId,
+          OR: [{ greenhouse: ownedGreenhouses(context.userId, false) }, { greenhouseId: { in: sharedDemoIds } }],
+        }),
       },
       orderBy: {
         createdAt: "desc",
